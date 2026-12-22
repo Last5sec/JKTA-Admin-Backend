@@ -1,13 +1,12 @@
-import nodemailer from "nodemailer";
+import { readFile } from "fs/promises";
+import path from "path";
 import dotenv from "dotenv";
 
 dotenv.config();
 
-/**
- * `secure` must match the port:
- *   465 => implicit TLS (true), 587/25 => STARTTLS (false).
- * SMTP_SECURE can override explicitly.
- */
+const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
+
+// Kept for backward compatibility if any file imports resolveSmtpConfig.
 const resolveSmtpConfig = () => {
     const port = parseInt(process.env.SMTP_PORT, 10) || 587;
     const secure =
@@ -29,12 +28,24 @@ const resolveSmtpConfig = () => {
 const senderAddress = () =>
     process.env.SMTP_EMAIL_FROM || process.env.SMTP_EMAIL;
 
-let cachedTransporter = null;
-const getTransporter = () => {
-    if (!cachedTransporter) {
-        cachedTransporter = nodemailer.createTransport(resolveSmtpConfig());
+const parseAddress = (value) => {
+    const trimmed = String(value).trim();
+    const match = trimmed.match(/^(.*?)<([^>]+)>$/);
+    if (match) {
+        const name = match[1].trim().replace(/^["']|["']$/g, "");
+        const email = match[2].trim();
+        return name ? { name, email } : { email };
     }
-    return cachedTransporter;
+    return { email: trimmed };
+};
+
+const parseRecipients = (to) => {
+    if (!to) return [];
+    const list = Array.isArray(to) ? to : String(to).split(",");
+    return list
+        .map((item) => String(item).trim())
+        .filter(Boolean)
+        .map(parseAddress);
 };
 
 const sanitizeError = (error) => {
@@ -45,27 +56,113 @@ const sanitizeError = (error) => {
     return parts.join(" | ") || "Unknown error";
 };
 
-const sendMail = (to, subject, text, html, attachments, from = senderAddress()) => {
-    const mailOptions = {
-        from,
-        to,
+const formatAttachments = async (attachments) => {
+    if (!Array.isArray(attachments) || attachments.length === 0) {
+        return undefined;
+    }
+
+    const formatted = [];
+    for (const item of attachments) {
+        if (!item) continue;
+
+        if (item.content !== undefined && item.content !== null) {
+            const content = Buffer.isBuffer(item.content)
+                ? item.content.toString("base64")
+                : item.encoding === "base64"
+                    ? String(item.content)
+                    : Buffer.from(String(item.content), item.encoding || "utf8").toString("base64");
+
+            formatted.push({
+                name: item.filename || "attachment",
+                content,
+            });
+        } else if (item.path) {
+            const fileName = item.filename || path.basename(item.path);
+            if (/^https?:\/\//i.test(item.path)) {
+                formatted.push({ name: fileName, url: item.path });
+            } else {
+                const fileBuffer = await readFile(item.path);
+                formatted.push({
+                    name: fileName,
+                    content: fileBuffer.toString("base64"),
+                });
+            }
+        }
+    }
+
+    return formatted.length > 0 ? formatted : undefined;
+};
+
+const sendMail = async (to, subject, text, html, attachments, from = senderAddress()) => {
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) {
+        const err = new Error("BREVO_API_KEY is missing in environment variables.");
+        err.code = "MISSING_API_KEY";
+        throw err;
+    }
+
+    const senderValue = from || senderAddress();
+    if (!senderValue) {
+        const err = new Error("SMTP_EMAIL_FROM or SMTP_EMAIL is missing.");
+        err.code = "MISSING_SENDER";
+        throw err;
+    }
+
+    const recipients = parseRecipients(to);
+    if (!recipients.length) {
+        const err = new Error("Recipient email address ('to') is required.");
+        err.code = "MISSING_RECIPIENT";
+        throw err;
+    }
+
+    const payload = {
+        sender: parseAddress(senderValue),
+        to: recipients,
         subject,
-        text,
-        html,
-        attachments,
     };
 
-    return new Promise((resolve, reject) => {
-        getTransporter().sendMail(mailOptions, (error, info) => {
-            if (error) {
-                console.error("Error sending email:", sanitizeError(error));
-                reject(error);
-            } else {
-                console.log("Message sent:", info.messageId);
-                resolve(info);
-            }
+    if (html && String(html).trim()) {
+        payload.htmlContent = String(html);
+    }
+    if (text && String(text).trim()) {
+        payload.textContent = String(text);
+    }
+    if (!payload.htmlContent && !payload.textContent) {
+        const err = new Error("Either 'html' or 'text' email content is required.");
+        err.code = "MISSING_CONTENT";
+        throw err;
+    }
+
+    try {
+        const brevoAttachments = await formatAttachments(attachments);
+        if (brevoAttachments) {
+            payload.attachment = brevoAttachments;
+        }
+
+        const response = await fetch(BREVO_API_URL, {
+            method: "POST",
+            headers: {
+                accept: "application/json",
+                "content-type": "application/json",
+                "api-key": apiKey,
+            },
+            body: JSON.stringify(payload),
         });
-    });
+
+        const responseText = await response.text();
+        if (!response.ok) {
+            const err = new Error(`Brevo API error: ${responseText}`);
+            err.responseCode = response.status;
+            throw err;
+        }
+
+        const data = responseText ? JSON.parse(responseText) : {};
+        console.log("Message sent:", data.messageId);
+        return data; // Includes { messageId }
+    } catch (error) {
+        console.error("Error sending email:", sanitizeError(error));
+        throw error;
+    }
 };
 
 /**

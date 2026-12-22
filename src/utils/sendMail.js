@@ -1,36 +1,50 @@
-import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 
 dotenv.config();
 
-// `secure` must match the port: 465 => true (implicit TLS),
-// 587/25 => false (STARTTLS). SMTP_SECURE can override explicitly.
-const smtpPort = parseInt(process.env.SMTP_PORT, 10) || 587;
-const smtpSecure =
-    process.env.SMTP_SECURE !== undefined && process.env.SMTP_SECURE !== ""
-        ? process.env.SMTP_SECURE === "true"
-        : smtpPort === 465;
-
-// Falls back to the authenticated mailbox so a valid sender is always set.
+// Falls back to SMTP_EMAIL so your verified Brevo sender is always used.
 const FROM = process.env.SMTP_EMAIL_FROM || process.env.SMTP_EMAIL;
+const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
 
-const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: smtpPort,
-    secure: smtpSecure,
-    auth: {
-        user: process.env.SMTP_EMAIL,
-        pass: process.env.SMTP_PASSWORD,
-    },
-});
+// Converts "Name <email@domain.com>" or "email@domain.com" into Brevo's { name, email } object.
+const parseAddress = (value) => {
+    const trimmed = String(value).trim();
+    const match = trimmed.match(/^(.*?)<([^>]+)>$/);
+    if (match) {
+        const name = match[1].trim().replace(/^["']|["']$/g, "");
+        const email = match[2].trim();
+        return name ? { name, email } : { email };
+    }
+    return { email: trimmed };
+};
+
+// Supports a single email string, comma-separated string, or array.
+const parseRecipients = (to) => {
+    const list = Array.isArray(to) ? to : String(to).split(",");
+    return list
+        .map((item) => String(item).trim())
+        .filter(Boolean)
+        .map(parseAddress);
+};
 
 const sendMail = async (to, subject, text, html, from = FROM) => {
-    // Validate email and other inputs
     if (!to || !subject || !html) {
         console.error(
             "Invalid parameters: 'to', 'subject', and 'html' are required."
         );
         throw new Error("Invalid parameters for sending email.");
+    }
+
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) {
+        console.error("BREVO_API_KEY is missing in environment variables.");
+        throw new Error("Email service is not configured.");
+    }
+
+    const senderValue = from || FROM;
+    if (!senderValue) {
+        console.error("SMTP_EMAIL_FROM or SMTP_EMAIL is missing.");
+        throw new Error("Email sender is not configured.");
     }
 
     // Construct the footer HTML
@@ -52,22 +66,44 @@ const sendMail = async (to, subject, text, html, from = FROM) => {
         </p>
     </div>`;
 
-    const mailOptions = {
-        from,
-        to,
+    const payload = {
+        sender: parseAddress(senderValue),
+        to: parseRecipients(to),
         subject,
-        text,
-        html,
+        htmlContent: html,
     };
 
+    // Only include textContent when non-empty (Brevo rejects empty strings).
+    if (text && String(text).trim()) {
+        payload.textContent = String(text);
+    }
+
     try {
-        const info = await transporter.sendMail(mailOptions);
-        console.log("Message sent:", info.messageId);
-        return info; // Return the info on success
+        const response = await fetch(BREVO_API_URL, {
+            method: "POST",
+            headers: {
+                accept: "application/json",
+                "content-type": "application/json",
+                "api-key": apiKey,
+            },
+            body: JSON.stringify(payload),
+        });
+
+        const responseText = await response.text();
+
+        if (!response.ok) {
+            console.error(
+                `Brevo API error (${response.status}):`,
+                responseText
+            );
+            throw new Error(`Brevo API returned status ${response.status}.`);
+        }
+
+        const data = responseText ? JSON.parse(responseText) : {};
+        console.log("Message sent:", data.messageId);
+        return data; // Includes { messageId } just like Nodemailer
     } catch (error) {
-        // Log error without crashing the server
         console.error("Error sending email:", error);
-        // You could also consider throwing the error here if you want to handle it at a higher level
         throw new Error("Failed to send email.");
     }
 };
